@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { getAllDrafts, putDraft, removeDraft as deleteStoredDraft, type StoredDraft } from "@/lib/draft-store";
 
 type Lang = "bn" | "en";
-type Draft = { id: string; title: string; caption: string; hashtags: string; location: string; platforms: string[]; date: string; fileName: string; updatedAt: string };
+type Draft = StoredDraft;
 
 const copy = {
   bn: {
@@ -38,31 +39,67 @@ export default function Page() {
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState("");
   const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [storageReady, setStorageReady] = useState(false);
   const [notice, setNotice] = useState("");
   const [query, setQuery] = useState("");
   const t = copy[lang];
 
   useEffect(() => {
-    try { const raw = localStorage.getItem("asmh-drafts-v1"); if (raw) setDrafts(JSON.parse(raw)); } catch {}
+    let cancelled = false;
+    (async () => {
+      try {
+        let saved = await getAllDrafts();
+        if (saved.length === 0) {
+          try {
+            const legacy = localStorage.getItem("asmh-drafts-v1");
+            if (legacy) {
+              const oldDrafts = JSON.parse(legacy) as Draft[];
+              for (const draft of oldDrafts) await putDraft(draft);
+              saved = oldDrafts;
+            }
+          } catch { /* Keep the app usable if legacy browser data is unavailable. */ }
+        }
+        if (!cancelled) setDrafts(saved);
+      } catch {
+        if (!cancelled) setNotice(lang === "bn" ? "এই ব্রাউজারে ড্রাফট স্টোরেজ চালু করা যায়নি।" : "Draft storage is unavailable in this browser.");
+      } finally { if (!cancelled) setStorageReady(true); }
+    })();
     try { const savedLang = localStorage.getItem("asmh-lang"); if (savedLang === "bn" || savedLang === "en") setLang(savedLang); } catch {}
     try { const savedTheme = localStorage.getItem("asmh-theme"); if (savedTheme) setDark(savedTheme === "dark"); } catch {}
+    return () => { cancelled = true; };
   }, []);
-
-  useEffect(() => { try { localStorage.setItem("asmh-drafts-v1", JSON.stringify(drafts)); } catch {} }, [drafts]);
   useEffect(() => { try { localStorage.setItem("asmh-lang", lang); } catch {} }, [lang]);
   useEffect(() => { try { localStorage.setItem("asmh-theme", dark ? "dark" : "light"); } catch {} }, [dark]);
   useEffect(() => { if (!file) { setPreviewUrl(""); return; } const u = URL.createObjectURL(file); setPreviewUrl(u); return () => URL.revokeObjectURL(u); }, [file]);
 
   const filteredDrafts = useMemo(() => drafts.filter(d => (d.title + " " + d.caption).toLowerCase().includes(query.toLowerCase())), [drafts, query]);
   const togglePlatform = (id: string) => setPlatforms(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id]);
-  const reset = () => { setTitle(""); setCaption(""); setHashtags(""); setLocation(""); setDate(""); setFile(null); setPlatforms(["Facebook", "Instagram"]); setActive("create"); };
-  const saveDraft = () => {
+  const reset = () => { setTitle(""); setCaption(""); setHashtags(""); setLocation(""); setDate(""); setFile(null); setEditingId(null); setPlatforms(["Facebook", "Instagram"]); setNotice(""); setActive("create"); };
+  const saveDraft = async () => {
     if (!platforms.length || !caption.trim()) { setNotice(t.required); return; }
-    const item: Draft = { id: crypto.randomUUID(), title, caption, hashtags, location, platforms, date, fileName: file?.name || "", updatedAt: new Date().toLocaleString() };
-    setDrafts(prev => [item, ...prev]); setNotice(t.savedMsg); setActive("drafts"); setTimeout(() => setNotice(""), 2800);
+    if (!storageReady) { setNotice(lang === "bn" ? "ড্রাফট স্টোরেজ প্রস্তুত হচ্ছে, একটু অপেক্ষা করুন।" : "Draft storage is still loading. Please wait."); return; }
+    const previous = editingId ? drafts.find(d => d.id === editingId) : undefined;
+    const item: Draft = { id: editingId || crypto.randomUUID(), title, caption, hashtags, location, platforms, date, fileName: file?.name || previous?.fileName || "", media: file || previous?.media, updatedAt: new Date().toISOString() };
+    try {
+      await putDraft(item);
+      setDrafts(prev => [item, ...prev.filter(d => d.id !== item.id)]);
+      setEditingId(null);
+      setNotice(lang === "bn" ? (previous ? "ড্রাফট আপডেট হয়েছে।" : t.savedMsg) : (previous ? "Draft updated." : t.savedMsg));
+      setActive("drafts");
+    } catch {
+      setNotice(lang === "bn" ? "ড্রাফট সংরক্ষণ করা যায়নি। ব্রাউজারের স্টোরেজ খালি আছে কি না দেখুন।" : "Could not save the draft. Check available browser storage.");
+    }
   };
-  const loadDraft = (d: Draft) => { setTitle(d.title); setCaption(d.caption); setHashtags(d.hashtags); setLocation(d.location); setPlatforms(d.platforms); setDate(d.date); setActive("create"); setNotice(d.fileName ? (lang === "bn" ? "নিরাপত্তার কারণে ফাইলটি আবার নির্বাচন করুন।" : "For privacy, please reselect the media file.") : ""); };
-  const removeDraft = (id: string) => setDrafts(prev => prev.filter(d => d.id !== id));
+  const loadDraft = (d: Draft) => {
+    setEditingId(d.id); setTitle(d.title); setCaption(d.caption); setHashtags(d.hashtags); setLocation(d.location); setPlatforms(d.platforms); setDate(d.date);
+    setFile(d.media ? new File([d.media], d.fileName || "saved-media", { type: d.media.type || "application/octet-stream" }) : null);
+    setActive("create"); setNotice(d.fileName && !d.media ? (lang === "bn" ? "এই পুরোনো ড্রাফটের মিডিয়া ফাইল আবার নির্বাচন করুন।" : "Please reselect media for this older draft.") : "");
+  };
+  const removeDraft = async (id: string) => {
+    try { await deleteStoredDraft(id); setDrafts(prev => prev.filter(d => d.id !== id)); }
+    catch { setNotice(lang === "bn" ? "ড্রাফট মুছতে সমস্যা হয়েছে।" : "Could not delete the draft."); }
+  };
   const isBn = lang === "bn";
 
   return (
@@ -118,7 +155,7 @@ export default function Page() {
           <div className="field"><label>{t.media}</label><div className="filebox"><input type="file" accept="image/*,video/*" onChange={e=>setFile(e.target.files?.[0]||null)}/><div className="muted">{file?.name||t.fileNone}</div></div></div>
           <div className="field"><label>{t.plan}</label><select value={date?"later":"now"} onChange={e=>{if(e.target.value==="now")setDate("");}}><option value="now">{t.now}</option><option value="later">{t.later}</option></select></div>
           <div className="field"><label>{t.date}</label><input type="datetime-local" value={date} onChange={e=>setDate(e.target.value)}/></div>
-          <div style={{display:"flex",gap:9,flexWrap:"wrap"}}><button className="btn primary" onClick={saveDraft}>{t.save}</button><button className="btn" onClick={()=>setNotice(t.tip)}>{t.preview}</button><button className="btn" onClick={reset}>{t.clear}</button></div>
+          <div style={{display:"flex",gap:9,flexWrap:"wrap"}}><button className="btn primary" onClick={saveDraft}>{editingId ? (isBn ? "আপডেট করুন" : "Update draft") : t.save}</button><button className="btn" onClick={()=>setNotice(t.tip)}>{t.preview}</button><button className="btn" onClick={reset}>{t.clear}</button></div>
           {notice&&<div className="notice">{notice}</div>}
           <div className="notice">{t.disclaimer} {t.api}</div>
         </div><div className="card"><div className="sectionhead" style={{marginTop:0}}><h2>{t.previewTitle}</h2><span className="pill">{platforms[0]||"—"}</span></div>
@@ -131,7 +168,7 @@ export default function Page() {
           {filteredDrafts.length===0?<div className="empty">{t.noDrafts}</div>:filteredDrafts.map(d=><div className="draft" key={d.id}><div><h3>{d.title||d.caption.slice(0,60)}</h3><p>{d.platforms.join(" · ")} · {d.updatedAt}</p><p>{d.caption.slice(0,150)}</p>{d.fileName&&<span className="muted">▧ {d.fileName}</span>}</div><div className="actions"><button className="smallbtn" onClick={()=>loadDraft(d)}>{t.edit}</button><button className="smallbtn" onClick={()=>removeDraft(d.id)}>{t.delete}</button></div></div>)}
         </div>}
 
-        {active==="calendar" && <div className="card"><h2>{t.calendar}</h2><div className="empty">{t.disclaimer}<p>{t.api}</p></div></div>}
+        {active==="calendar" && <div className="card"><h2>{t.calendar}</h2>{drafts.filter(d=>d.date).length===0?<div className="empty">{isBn?"এখনও কোনো পরিকল্পিত পোস্ট নেই।":"No planned posts yet."}</div>:drafts.filter(d=>d.date).sort((a,b)=>a.date.localeCompare(b.date)).map(d=><div className="draft" key={d.id}><div><h3>{d.title||d.caption.slice(0,60)}</h3><p>{new Date(d.date).toLocaleString(lang==="bn"?"bn-BD":"en-US")} · {d.platforms.join(" · ")}</p></div><div className="actions"><button className="smallbtn" onClick={()=>loadDraft(d)}>{t.edit}</button><button className="smallbtn" onClick={()=>removeDraft(d.id)}>{t.delete}</button></div></div>)}<div className="notice">{t.disclaimer} {t.api}</div></div>}
         {active==="history" && <div className="card"><h2>{t.history}</h2><div className="empty">{isBn?"এখনও কোনো পোস্ট প্রকাশিত হয়নি।":"No posts have been published yet."}<p>{t.disclaimer}</p></div></div>}
         {active==="accounts" && <div className="card"><h2>{t.accounts}</h2><div className="platformgrid">{networks.map(n=><div className="platform" key={n.id}><b style={{background:n.color}}>{n.icon}</b><strong>{n.id}</strong><small>{t.direct}</small><p className="muted">{n.mode}</p></div>)}</div><div className="notice">{t.api}</div></div>}
         {active==="settings" && <div className="card"><h2>{t.settings}</h2><div className="field"><label>{t.language}</label><select value={lang} onChange={e=>setLang(e.target.value as Lang)}><option value="bn">বাংলা</option><option value="en">English</option></select></div><div className="field"><label>{t.theme}</label><select value={dark?"dark":"light"} onChange={e=>setDark(e.target.value==="dark")}><option value="dark">{t.dark}</option><option value="light">{t.light}</option></select></div><div className="notice">{t.disclaimer}</div></div>}
